@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// 创建后台进程时隐藏控制台窗口
 #[cfg(windows)]
@@ -187,9 +187,24 @@ impl Reporter {
     }
 }
 
-/// 刷新进程列表。 @author cn
+/// 刷新进程列表（仅获取名称与内存，再按需读取 node 进程命令行，减少开销）。 @author cn
 fn refresh_system(sys: &mut System) {
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let base = ProcessRefreshKind::nothing().with_memory();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, base);
+    let node_pids: Vec<Pid> = sys
+        .processes()
+        .iter()
+        .filter(|(_, proc)| {
+            proc.name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("node.exe")
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    if !node_pids.is_empty() {
+        let cmd_kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&node_pids), false, cmd_kind);
+    }
 }
 
 /// 判断进程是否为 uni-app（Vite）编译 node 进程。 @author cn
@@ -201,13 +216,17 @@ fn is_uni_process(proc: &sysinfo::Process) -> bool {
     {
         return false;
     }
-    let cmd = proc
-        .cmd()
+    let args = proc.cmd();
+    let has_plugin = args
         .iter()
-        .map(|s| s.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
-    cmd.contains("vite-plugin-uni") && (cmd.contains("bin\\uni.js") || cmd.contains("bin/uni.js"))
+        .any(|arg| arg.to_string_lossy().contains("vite-plugin-uni"));
+    if !has_plugin {
+        return false;
+    }
+    args.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        text.contains("bin\\uni.js") || text.contains("bin/uni.js")
+    })
 }
 
 /// 解析状态文件。 @author cn
@@ -286,11 +305,14 @@ fn stop_legacy(sys: &mut System, paths: &AppPaths, cfg: &Config) -> Vec<u32> {
     killed
 }
 
-/// 采集当前状态快照（供界面定时刷新使用）。 @author cn
-pub fn collect_status(cfg: &Config, paths: &AppPaths) -> StatusSnapshot {
-    let mut sys = System::new();
-    refresh_system(&mut sys);
-    let managed = managed_pids(&sys, paths, cfg);
+/// 使用已有进程表采集状态快照，避免频繁创建 System 造成内存反复分配。 @author cn
+fn collect_status_with_system(
+    cfg: &Config,
+    paths: &AppPaths,
+    sys: &mut System,
+) -> StatusSnapshot {
+    refresh_system(sys);
+    let managed = managed_pids(sys, paths, cfg);
     let mut projects = Vec::new();
     for project in &cfg.projects {
         let mut status = ProjectStatus {
@@ -328,6 +350,12 @@ pub fn collect_status(cfg: &Config, paths: &AppPaths) -> StatusSnapshot {
         }
     }
     StatusSnapshot { projects, legacy }
+}
+
+/// 采集当前状态快照（供界面定时刷新使用）。 @author cn
+pub fn collect_status(cfg: &Config, paths: &AppPaths) -> StatusSnapshot {
+    let mut sys = System::new();
+    collect_status_with_system(cfg, paths, &mut sys)
 }
 
 /// 读取文件尾部若干行。 @author cn
@@ -779,15 +807,18 @@ pub fn spawn_cleanup_legacy(
 
 /// 启动状态轮询线程，定时把状态快照推送给界面。 @author cn
 pub fn spawn_status_thread(tx: Sender<AppMsg>, ctx: egui::Context) {
-    thread::spawn(move || loop {
-        // 直接读取 exe 目录配置，保证设置修改后立即生效
+    thread::spawn(move || {
         let paths = AppPaths::from_exe_dir();
-        let cfg = Config::load(&paths.config_file());
-        let snapshot = collect_status(&cfg, &paths);
-        if tx.send(AppMsg::Status(snapshot)).is_err() {
-            break;
+        let mut sys = System::new();
+        loop {
+            // 直接读取 exe 目录配置，保证设置修改后立即生效
+            let cfg = Config::load(&paths.config_file());
+            let snapshot = collect_status_with_system(&cfg, &paths, &mut sys);
+            if tx.send(AppMsg::Status(snapshot)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+            thread::sleep(Duration::from_millis(1500));
         }
-        ctx.request_repaint();
-        thread::sleep(Duration::from_millis(1500));
     });
 }

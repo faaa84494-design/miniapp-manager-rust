@@ -1194,7 +1194,7 @@ impl eframe::App for App {
             });
 
         self.settings_window(ctx, &p);
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(1000));
     }
 }
 
