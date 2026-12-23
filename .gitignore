@@ -1,0 +1,4 @@
+/target/
+miniapp-config.json
+miniapp-state/
+*.log
