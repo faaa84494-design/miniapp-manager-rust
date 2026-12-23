@@ -7,7 +7,9 @@ use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Layout, Margin, RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
-use miniapp_manager::config::{Config, ProjectConfig, MODE_PROD, MODE_TEST};
+use miniapp_manager::config::{
+    detect_devtool_cli, detect_hbuilder_root, Config, ProjectConfig, MODE_PROD, MODE_TEST,
+};
 use miniapp_manager::manager::{
     self, Action, AppMsg, AppPaths, Level, LogEntry, ProjectStatus, Reporter, StatusSnapshot,
 };
@@ -346,8 +348,9 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let paths = AppPaths::from_exe_dir();
         let config_file = paths.config_file();
-        let config = Config::load(&config_file);
-        if !config_file.exists() {
+        let mut config = Config::load(&config_file);
+        let detected = config.fill_missing_tool_paths();
+        if !config_file.exists() || !detected.is_empty() {
             let _ = config.save(&config_file);
         }
         paths.ensure_state_dir();
@@ -365,6 +368,16 @@ impl App {
                 chrono::Local::now().format("%H:%M:%S")
             ),
         });
+        if !detected.is_empty() {
+            logs.push(LogEntry {
+                level: Level::Info,
+                text: format!(
+                    "[{}] 已自动探测并填入工具路径：{}",
+                    chrono::Local::now().format("%H:%M:%S"),
+                    detected.join("、")
+                ),
+            });
+        }
 
         Self {
             ctx: cc.egui_ctx.clone(),
@@ -454,6 +467,37 @@ impl App {
         self.settings_draft = self.config.clone();
         self.settings_error = None;
         self.show_settings = true;
+    }
+
+    /// 在设置窗口中自动探测并填充空白工具路径（不覆盖已有配置）。 @author cn
+    fn auto_detect_tool_paths(&mut self) {
+        let mut any_empty = false;
+        let mut filled = 0usize;
+        if self.settings_draft.hbuilder_root.trim().is_empty() {
+            any_empty = true;
+            if let Some(path) = detect_hbuilder_root() {
+                self.settings_draft.hbuilder_root = path;
+                filled += 1;
+            }
+        }
+        if self.settings_draft.devtool_cli.trim().is_empty() {
+            any_empty = true;
+            if let Some(path) = detect_devtool_cli() {
+                self.settings_draft.devtool_cli = path;
+                filled += 1;
+            }
+        }
+        self.settings_error = if !any_empty {
+            Some("工具路径已填写，自动探测不会覆盖已有配置".to_string())
+        } else if filled == 0 {
+            Some("未能自动探测到工具路径，请手动选择".to_string())
+        } else if self.settings_draft.hbuilder_root.trim().is_empty()
+            || self.settings_draft.devtool_cli.trim().is_empty()
+        {
+            Some("部分工具路径未能探测到，请手动补充".to_string())
+        } else {
+            None
+        };
     }
 
     /// 保存设置窗口内容。 @author cn
@@ -1093,12 +1137,21 @@ impl App {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("工具路径")
-                                .size(13.5)
-                                .strong()
-                                .color(p.text),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("工具路径")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_button(ui, "自动探测", BtnKind::Secondary, true, p)
+                                    .clicked()
+                                {
+                                    self.auto_detect_tool_paths();
+                                }
+                            });
+                        });
                         ui.add_space(6.0);
                         path_row(
                             ui,
